@@ -9,6 +9,8 @@
 
 # Hidden
 /HIDE
+*/HIDE
+/.idea
 
 # VENV
 /virtual_env
