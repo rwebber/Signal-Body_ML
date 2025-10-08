@@ -4,6 +4,15 @@
 # Isadora binary files
 /*.izz
 
+# Training Folders
+/_*
+
+# Hidden
+/HIDE
+
+# VENV
+/virtual_env
+
 # Temporary data files
 /training_data.json
 /trained_model.pkl

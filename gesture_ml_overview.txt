@@ -1,0 +1,128 @@
+TECHNICAL OVERVIEW: Time-Series Gesture Classification in Pythoner (scikit-learn)
+================================================================================
+
+1) Core Idea
+------------
+- Classification over fixed-length windows of sensor data.
+- Support multiple modalities (e.g., 32×(x,y,z) joints from Kinect, IMU (ax, ay, az), force).
+- Normalize and resample sequences to a fixed number of steps per model.  
+- To allow different gesture durations (e.g., 100 vs 300 samples), we support multiple window sizes and either:
+  - (A) Multi-model approach: train a separate RF model per window length (e.g., 90, 180, 300).  
+  - (B) Single-model approach with feature resampling: resample any length window to a canonical length (easiest to start).
+- Inference uses a sliding buffer and can evaluate multiple window sizes simultaneously, so a short gesture can be recognized inside a long stream.
+
+-------------------------------------------------------------------------------
+
+2) Open JSON Data Format
+------------------------
+Design for cross-device inputs with minimal assumptions.
+
+Per-sample JSON (one time step):
+{
+  "time_ms": 0,
+  "channels": {
+    "joints/hip.x": 0.12, "joints/hip.y": 1.05, "joints/hip.z": 2.33,
+    "imu/ax": -0.02, "imu/ay": 0.10, "imu/az": 0.98,
+    "force/grip": 0.21
+  },
+  "meta": { "source": "kinect_v2", "subject_id": "A01", "fps": 30 }
+}
+
+Per-gesture JSON (stored on disk):
+{
+  "label": "wave_right",
+  "window_size": 180,
+  "sample_rate_hz": 30,
+  "sequence": [ { ...sample... }, { ...sample... }, ... ],
+  "schema": {
+    "channel_list": ["joints/hip.x","joints/hip.y","joints/hip.z","imu/ax","imu/ay","imu/az","force/grip"]
+  }
+}
+
+-------------------------------------------------------------------------------
+
+3) Preprocessing & Feature Engineering
+--------------------------------------
+- Channel selection & ordering (stable schema).
+- Normalization (root-center, StandardScaler).
+- Temporal resampling to canonical L steps.
+- Derived features: velocity, acceleration, magnitudes.
+- Flatten: [time × channels] into 1D feature vector.
+
+-------------------------------------------------------------------------------
+
+4) Training Flow (Collector/Trainer)
+------------------------------------
+- Inputs: three triggers (start, record, stop), JSON sample, label, window size, data_dir, train_now.
+- On start: open new buffer.
+- On record: append parsed JSON.
+- On stop: validate, resample, persist JSON under label folder.
+- On train_now: load all gestures, preprocess, train RandomForestClassifier, save with joblib.
+
+-------------------------------------------------------------------------------
+
+5) Inference Flow (Runtime Classifier)
+--------------------------------------
+- Maintain rolling buffer of max_window_size samples.
+- On classify_trigger:
+  - For each window size supported:
+    - Take most recent L samples, resample, normalize, flatten, predict label + probabilities.
+- Output: JSON with top label, proba, and all predictions.
+
+-------------------------------------------------------------------------------
+
+6) File/Folder Layout
+---------------------
+data_dir/
+  gestures/
+    wave_right/
+      2025-09-29T12-00-31Z.json
+    punch_left/
+      2025-09-29T12-10-11Z.json
+  models/
+    rf_gesture_model.joblib
+  cache/
+    schema.json
+
+-------------------------------------------------------------------------------
+
+7) Hyperparameters
+------------------
+- window_sizes: [180] or [90,180].
+- n_estimators: 300–600.
+- max_depth: None or 20–40.
+- class_weight: "balanced".
+- random_state: fixed for reproducibility.
+
+-------------------------------------------------------------------------------
+
+8) Pythoner Integration Notes
+-----------------------------
+- Match inputs/outputs count to python_init and python_main parameters.
+- Include # iz_input / # iz_output comments.
+- Include if __name__ == '__main__': block for IDE testing.
+- Avoid infinite loops; use triggers.
+- Validate inputs to avoid crashes.
+
+-------------------------------------------------------------------------------
+
+9) Script Templates (Pythoner-ready)
+------------------------------------
+
+A) Collector + Trainer (Script A)
+---------------------------------
+[Code for collector + trainer script here – see previous detailed script A]
+
+B) Runtime Classifier (Script B)
+--------------------------------
+[Code for runtime classifier script here – see previous detailed script B]
+
+-------------------------------------------------------------------------------
+
+10) Practical Tips
+------------------
+- 32 Kinect joints = 96 channels; with 180 frames, feature vector is large but manageable for RandomForest.
+- Use consistent units and channel naming.
+- Keep readme.json in data_dir to document schema and preprocessing rules.
+
+END OF DOCUMENT

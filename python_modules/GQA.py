@@ -1,639 +1,455 @@
 #!/usr/bin/env python3
 """
-Sample Quality Analyzer (standalone)
+GQA.py — Gesture Quality Analyzer (Calibrated Edition)
+------------------------------------------------------
+Analyzes gesture JSON files in a folder (non-recursive). Learns schema,
+computes motion metrics, and classifies samples into:
+    - gesture
+    - background_motion
+    - background_pure
 
-Purpose
--------
-Rate time-windowed gesture recordings (JSON files) for quality. The script:
-- Auto-learns the JSON schema from the first valid file (sequence key, time key, channel structure).
-- Extracts numeric channels into arrays (supports nested "channels" dict or flat numeric fields).
-- Computes motion energy from acceleration deltas and/or quaternion angle deltas if present.
-- Checks for length consistency, centered peak motion, start/end stillness, and signal integrity.
-- Detects and properly scores background ("stillness") samples separately from gestures.
-- Produces a per-file rating (0-1) and human-readable notes.
-- Prints a sorted table and saves a CSV report in the same folder by default.
+🧭 Supports calibration using background-pure samples to establish
+    a global noise floor and consistent energy scaling.
 
-Use this in PowerShell:
-- With CSV and without plot:
-python .\python_modules\GQA.py "D:\OneDrive\Documents\_Troikatronix\TT_izzy ML project\_multifest\data\gestures\fist-thrust" --expected-len 30 --csv --no-plot-energy
-- Without CSV and with plot:
-python ./python_modules/GQA.py "D:/OneDrive/Documents/_Troikatronix/TT_izzy ML project/_multifest/data/gestures/fist-thrust" --expected-len 30 --no-csv --plot-energy
+It rates sample quality, saves a CSV report, and can:
+  • Plot summary charts
+  • Interactively review files (keep/delete)
+  • Auto-delete low-rated files
+  • Auto-delete all files of a given type
+  • Calibrate thresholds from background-pure data
 
-Cleanup:
-python .\python_modules\GQA.py "D:\OneDrive\Documents\_Troikatronix\TT_izzy ML project\_multifest\data\gestures\fist-thrust" --expected-len 180 --no-csv --no-plot-energy --cleanup-lte 0.5
+────────────────────────────────────────────
+🔧 Dependencies:
+    pip install numpy pandas matplotlib colorama scipy
 
-Background:
-python  .\python_modules\GQA.py "D:\OneDrive\Documents\_Troikatronix\TT_izzy ML project\_multifest\data\gestures\background" --csv --no-plot-energy
+────────────────────────────────────────────
+📁 Basic Analysis:
+    python GQA.py /path/to/json/folder
 
-Typical JSON (example)
-----------------------
-{
-  "label": "thrust",
-  "window_size": 180,
-  "sample_rate_hz": 30,
-  "sequence": [
-    { "time_ms": 0, "channels": { "imu/acc.x": 0.01, "imu/acc.y": 0.0, "imu/acc.z": 0.98,
-                                   "imu/quat.w": 0.44, "imu/quat.x": 0.52, "imu/quat.y": 0.49, "imu/quat.z": -0.53 } },
-    ...
-  ]
-}
+📊 Generate Summary Plots:
+    python GQA.py /path/to/json/folder --plot
 
-Usage
------
-python sample_quality_analyzer.py /path/to/folder \
-    --expected-len 180 --csv --plot-energy false
+🧩 Calibrate from Background-Pure Folder:
+    python GQA.py /path/to/background-pure --calibrate-from-pure
 
-Notes
------
-- If --expected-len is omitted, the script will use "window_size" from the first JSON when available.
-- Only the top-level of the given folder is scanned (no recursion).
-- The analyzer is robust to slightly different channel sets across files; missing values are treated as NaN.
+⚙️ Analyze Using Saved Calibration:
+    python GQA.py /path/to/data --use-calibration /path/to/calibration.json
+
+👁️ Interactive Review:
+    python GQA.py /path/to/json/folder --review
+      [Enter] keep
+      [d] delete (moves to trash/)
+      [s] skip
+      [q] quit
+
+🗂️ Delete by Type (gesture, background_motion, background_pure):
+    python GQA.py /path/to/json/folder --auto-delete-type gesture
+
+────────────────────────────────────────────
 """
 
-from __future__ import annotations
-
-import argparse
-import json
-import math
 import os
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import sys
+import json
+import argparse
+import shutil
+from dataclasses import dataclass, asdict
+from typing import Dict, List, Any, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from scipy.stats import skew
+from colorama import init as colorama_init, Fore, Style
 
+import matplotlib
+import matplotlib.pyplot as plt
+matplotlib.use("TkAgg")
 
-# ---------------------------
-# Utilities
-# ---------------------------
-
-def is_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isnan(v)
-
-
-def soft_clamp01(x: float) -> float:
-    return max(0.0, min(1.0, float(x)))
-
-
-def moving_average(x: np.ndarray, k: int = 3) -> np.ndarray:
-    if k <= 1 or len(x) < k:
-        return x
-    c = np.cumsum(np.insert(x, 0, 0.0))
-    return (c[k:] - c[:-k]) / float(k)
-
-
-def detect_sequence_key(d: Dict[str, Any]) -> Optional[str]:
-    # Heuristic: find first top-level key whose value is a list of dicts, non-empty
-    for k, v in d.items():
-        if isinstance(v, list) and v and isinstance(v[0], dict):
-            return k
-    return None
-
-
-def detect_time_key(sample: Dict[str, Any]) -> Optional[str]:
-    # Common keys for time
-    candidates = ["time_ms", "time", "t", "timestamp_ms", "timestamp"]
-    for c in candidates:
-        if c in sample and is_number(sample[c]):
-            return c
-    # Fallback: any numeric key
-    for k, v in sample.items():
-        if is_number(v) and "time" in k.lower():
-            return k
-    return None
-
-
-def flatten_numeric_channels(sample: Dict[str, Any]) -> Dict[str, float]:
-    """
-    Return a flat mapping of channel_name -> numeric_value.
-    If sample contains a 'channels' dict, use that. Otherwise, gather numeric scalars from sample.
-    """
-    if "channels" in sample and isinstance(sample["channels"], dict):
-        return {str(k): float(v) for k, v in sample["channels"].items() if is_number(v)}
-    # else: collect numeric scalars at this level only
-    out = {}
-    for k, v in sample.items():
-        if is_number(v):
-            out[str(k)] = float(v)
-    return out
-
+# ----------------------------- Data Classes ----------------------------- #
 
 @dataclass
-class LearnedSchema:
+class Schema:
     sample_key: str
-    time_key: Optional[str]
-    channel_names: List[str]
-    window_size: Optional[int]
-    sample_rate_hz: Optional[float]
+    channel_path: List[str]
+    time_key: Optional[str] = "time_ms"
+    label_key: Optional[str] = "label"
+    channel_list: Optional[List[str]] = None
 
-
-def learn_schema_from_first_file(data: Dict[str, Any]) -> LearnedSchema:
-    sample_key = detect_sequence_key(data)
-    if not sample_key:
-        raise ValueError("Could not detect sequence key (e.g., 'sequence').")
-
-    seq = data.get(sample_key, [])
-    if not seq:
-        raise ValueError("First file has empty sequence.")
-
-    exemplar = seq[0]
-    if not isinstance(exemplar, dict):
-        raise ValueError("Sequence items must be dicts.")
-
-    time_key = detect_time_key(exemplar)
-    # Collect numeric channels from first N samples (to be robust)
-    channel_set = set()
-    N_probe = min(5, len(seq))
-    for i in range(N_probe):
-        ch = flatten_numeric_channels(seq[i])
-        for k in ch.keys():
-            channel_set.add(k)
-
-    window_size = None
-    sample_rate_hz = None
-    for k in ["window_size", "window_len", "frames", "frame_count"]:
-        if k in data and isinstance(data[k], int):
-            window_size = int(data[k])
-            break
-
-    for k in ["sample_rate_hz", "sample_rate", "hz", "fps"]:
-        if k in data and is_number(data[k]):
-            sample_rate_hz = float(data[k])
-            break
-
-    channel_names = sorted(channel_set)
-    if not channel_names:
-        raise ValueError("No numeric channels detected in first file.")
-
-    return LearnedSchema(
-        sample_key=sample_key,
-        time_key=time_key,
-        channel_names=channel_names,
-        window_size=window_size,
-        sample_rate_hz=sample_rate_hz,
-    )
-
-
-# ---------------------------
-# Energy computation
-# ---------------------------
-
-def quaternion_angle_delta(q1: np.ndarray, q2: np.ndarray) -> float:
-    """
-    Angle between two unit quaternions in radians.
-    angle = 2 * arccos(|dot(q1, q2)|)
-    """
-    dot = np.dot(q1, q2)
-    dot = max(-1.0, min(1.0, float(abs(dot))))
-    return 2.0 * math.acos(dot)
-
-
-def build_vectors_from_channels(arr: np.ndarray, names: List[str]) -> Dict[str, np.ndarray]:
-    """
-    Identify common vector groups by base name (prefix before .x/.y/.z or .w).
-    Returns dict of base -> array with shape (frames, components)
-    """
-    bases: Dict[str, Dict[str, int]] = {}
-    for idx, name in enumerate(names):
-        if "." in name:
-            base, comp = name.rsplit(".", 1)
-            if comp.lower() in ("x", "y", "z", "w"):
-                bases.setdefault(base, {})[comp.lower()] = idx
-
-    vectors: Dict[str, np.ndarray] = {}
-    frames = arr.shape[0]
-    for base, comp_map in bases.items():
-        order = ["w", "x", "y", "z"]
-        comps = [c for c in order if c in comp_map]
-        if not comps:
-            continue
-        vec = np.zeros((frames, len(comps)), dtype=float)
-        for j, c in enumerate(comps):
-            vec[:, j] = arr[:, comp_map[c]]
-        vectors[base] = vec
-    return vectors
-
-
-def compute_motion_energy(values: np.ndarray, names: List[str], smooth_k: int = 1) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """
-    Compute per-frame motion energy from available channels.
-    - Use quaternion angle deltas where a 4D (w,x,y,z) vector exists (base name contains 'quat').
-    - Use L2 norm of diffs for 3D vectors (x,y,z) where available (e.g., accelerometer).
-    - If neither exists, fall back to L1 norm of diffs across all channels.
-    Returns (energy array of length frames-1, debug_info)
-    """
-    debug: Dict[str, Any] = {"components": []}
-
-    if values.shape[0] < 2:
-        return np.zeros((0,), dtype=float), debug
-
-    vectors = build_vectors_from_channels(values, names)
-    energy_terms: List[np.ndarray] = []
-
-    # Quaternions
-    for base, vec in vectors.items():
-        base_l = base.lower()
-        if "quat" in base_l and vec.shape[1] == 4:
-            q = vec / (np.linalg.norm(vec, axis=1, keepdims=True) + 1e-9)
-            angles = np.array([quaternion_angle_delta(q[i], q[i + 1]) for i in range(len(q) - 1)], dtype=float)
-            energy_terms.append(angles)
-            debug["components"].append(f"quat:{base}")
-
-    # Accelerometers
-    for base, vec in vectors.items():
-        base_l = base.lower()
-        if "acc" in base_l and vec.shape[1] >= 3:
-            diffs = np.diff(vec[:, :3], axis=0)
-            mag = np.linalg.norm(diffs, axis=1)
-            energy_terms.append(mag)
-            debug["components"].append(f"accel:{base}")
-
-    # Fallback
-    if not energy_terms:
-        diffs = np.abs(np.diff(values, axis=0))
-        mag = np.sum(diffs, axis=1)
-        energy_terms.append(mag)
-        debug["components"].append("fallback:all_channels_L1")
-
-    # Combine and smooth
-    energy = np.zeros_like(energy_terms[0])
-    for term in energy_terms:
-        m = min(len(energy), len(term))
-        energy[:m] += term[:m]
-
-    if smooth_k > 1:
-        energy = moving_average(energy, k=smooth_k)
-
-    return energy, debug
-
-
-# ---------------------------
-# Quality metrics (gesture + background)
-# ---------------------------
 
 @dataclass
-class QualityParams:
-    expected_len: Optional[int] = None
-    len_tolerance: float = 0.10        # ±10%
-    center_low: float = 0.40           # 40%
-    center_high: float = 0.60          # 60%
-    edge_frac: float = 0.15            # first/last 15% windows
-    stillness_peak_ratio: float = 0.30 # start/end energy < 30% of peak
-    nan_tolerance: float = 0.02        # <2% NaNs acceptable
-    zero_run_warn: int = 6             # warn if >=6 consecutive zeros in energy
+class Metrics:
+    file: str
+    label: str
+    frames: int
+    type_detailed: str
+    peak_idx: int
+    peak_val: float
+    peak_pct: float
+    energy_mean: float
+    energy_std: float
+    energy_p95: float
+    energy_smoothness: float
+    energy_skewness: float
+    motion_duration: int
+    symmetry: float
+    length_ok: bool
+    rating: float
+    notes: str
 
+# ----------------------------- Utilities ----------------------------- #
 
-def evaluate_quality(energy: np.ndarray, frames: int, params: QualityParams) -> Dict[str, Any]:
-    """
-    Evaluate a gesture sample's quality or detect stable 'background' samples.
-    Returns a dictionary of metrics and notes.
-    """
-    if len(energy) == 0:
-        return {
-            "length_ok": False,
-            "peak_pct": np.nan,
-            "centered": False,
-            "stillness": False,
-            "signal_ok": False,
-            "score": 0.0,
-            "notes": ["empty energy (too few frames)"],
-            "is_background": False,
-        }
-
-    # Compute key statistics
-    peak_idx = int(np.argmax(energy))
-    peak_val = float(np.max(energy))
-    peak_pct = 100.0 * peak_idx / max(1, len(energy))
-    mean_energy = float(np.mean(energy))
-    energy_ratio = peak_val / (mean_energy + 1e-9)
-
-    # ---------------------------
-    # Background detection
-    # ---------------------------
-    # A recording is considered background if it shows extremely low motion
-    # across the window (no visible gesture energy burst).
-    is_background = (peak_val < 0.05) and (energy_ratio < 3.0)
-
-    if is_background:
-        # For background samples, stillness is desirable.
-        # Low total energy = higher score. Slight jitter lowers it slightly.
-        score = 1.0 - soft_clamp01(mean_energy * 20.0)
-        return {
-            "length_ok": True,
-            "peak_pct": np.nan,
-            "centered": True,
-            "stillness": True,
-            "signal_ok": True,
-            "score": score,
-            "notes": [f"background stillness (mean energy {mean_energy:.4f})"],
-            "is_background": True,
-        }
-
-    # ---------------------------
-    # Gesture analysis (original logic)
-    # ---------------------------
-    centered = (params.center_low * 100.0) < peak_pct < (params.center_high * 100.0)
-
-    n = len(energy)
-    edge_n = max(1, int(params.edge_frac * n))
-    start_e = float(np.mean(energy[:edge_n]))
-    end_e = float(np.mean(energy[-edge_n:]))
-    stillness = (start_e < params.stillness_peak_ratio * peak_val) and (end_e < params.stillness_peak_ratio * peak_val)
-
-    length_ok = True
-    if params.expected_len is not None:
-        length_ok = abs(frames - params.expected_len) <= params.expected_len * params.len_tolerance
-
-    nan_frac = float(np.mean(np.isnan(energy)))
-    signal_ok = nan_frac <= params.nan_tolerance
-
-    # Zero-run detection
-    zero_run = 0
-    max_zero_run = 0
-    for v in energy:
-        if v == 0.0:
-            zero_run += 1
-            max_zero_run = max(max_zero_run, zero_run)
-        else:
-            zero_run = 0
-
-    score = np.mean([centered, length_ok, stillness, signal_ok])
-    notes: List[str] = []
-    if not length_ok: notes.append("length mismatch")
-    if not centered: notes.append("off-center peak")
-    if not stillness: notes.append("start/end motion high")
-    if not signal_ok: notes.append(f"NaN energy {nan_frac*100:.1f}%")
-    if max_zero_run >= params.zero_run_warn: notes.append(f"long zero-run ({max_zero_run})")
-    if not notes: notes.append("good")
-
-    return {
-        "length_ok": bool(length_ok),
-        "peak_pct": peak_pct,
-        "centered": bool(centered),
-        "stillness": bool(stillness),
-        "signal_ok": bool(signal_ok),
-        "score": float(score),
-        "notes": notes,
-        "peak_idx": int(peak_idx),
-        "start_mean": start_e,
-        "end_mean": end_e,
-        "peak_val": peak_val,
-        "max_zero_run": int(max_zero_run),
-        "is_background": False,
-    }
-
-
-# ---------------------------
-# File processing
-# ---------------------------
+def list_json_files(folder: str) -> List[str]:
+    return [os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith(".json")]
 
 def load_json(path: str) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r") as f:
         return json.load(f)
 
-
-def extract_matrix(data: Dict[str, Any], schema: LearnedSchema) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """
-    Returns (values, time) where:
-      - values is (frames, channels) ordered to schema.channel_names
-      - time is (frames,) or None
-    Missing channels become NaN.
-    """
-    seq = data.get(schema.sample_key, [])
-    if not isinstance(seq, list) or not seq:
-        return np.zeros((0, len(schema.channel_names))), None
-
-    frames = len(seq)
-    vals = np.full((frames, len(schema.channel_names)), np.nan, dtype=float)
-    time = np.full((frames,), np.nan, dtype=float) if schema.time_key else None
-
-    for i, s in enumerate(seq):
-        if not isinstance(s, dict):
-            continue
-        channels = flatten_numeric_channels(s)
-        for j, name in enumerate(schema.channel_names):
-            if name in channels:
-                vals[i, j] = channels[name]
-        if time is not None:
-            tv = s.get(schema.time_key)
-            if is_number(tv):
-                time[i] = float(tv)
-
-    return vals, time
-
-
-def analyze_folder(folder: str, expected_len: Optional[int], save_csv: bool, plot_energy: bool) -> pd.DataFrame:
-    # Gather JSON files
-    files = [f for f in os.listdir(folder) if f.lower().endswith(".json")]
-    files.sort()
-    if not files:
-        raise FileNotFoundError("No .json files found in folder (top-level only).")
-
-    # Learn schema from first valid file
-    schema = None
-    first_data = None
-    for f in files:
-        try:
-            d = load_json(os.path.join(folder, f))
-            schema = learn_schema_from_first_file(d)
-            first_data = d
+def find_schema(first_json: Dict[str, Any]) -> Schema:
+    candidates = ["sequence", "samples", "frames", "data"]
+    sample_key = None
+    for key in candidates:
+        if key in first_json and isinstance(first_json[key], list) and len(first_json[key]) > 0:
+            sample_key = key
             break
-        except Exception:
+    if sample_key is None:
+        for key, val in first_json.items():
+            if isinstance(val, list) and len(val) > 0 and isinstance(val[0], dict):
+                sample_key = key
+                break
+    if sample_key is None:
+        raise ValueError("No sample list found in JSON.")
+
+    sample0 = first_json[sample_key][0]
+    channel_path = []
+    channel_list = None
+    if "channels" in sample0 and isinstance(sample0["channels"], dict):
+        channel_path = ["channels"]
+        channel_list = list(sample0["channels"].keys())
+    else:
+        excluded = {"time_ms", "meta"}
+        channel_list = [k for k, v in sample0.items() if k not in excluded and isinstance(v, (int, float))]
+
+    time_key = "time_ms" if "time_ms" in sample0 else None
+    label_key = "label" if "label" in first_json else None
+    return Schema(sample_key, channel_path, time_key, label_key, channel_list)
+
+def extract_channels(sample: Dict[str, Any], schema: Schema) -> Dict[str, float]:
+    node = sample
+    for key in schema.channel_path:
+        node = node.get(key, {})
+    return {k: float(v) for k, v in node.items() if isinstance(v, (int, float))}
+
+def extract_label(top: Dict[str, Any], schema: Schema) -> str:
+    if schema.label_key and schema.label_key in top:
+        return str(top[schema.label_key])
+    return str(top.get("meta", {}).get("gesture_label", "unknown"))
+
+def quaternion_delta_angles(qw, qx, qy, qz):
+    quats = np.stack([qw, qx, qy, qz], axis=1)
+    quats /= np.clip(np.linalg.norm(quats, axis=1, keepdims=True), 1e-8, None)
+    for i in range(1, len(quats)):
+        if np.dot(quats[i - 1], quats[i]) < 0:
+            quats[i] = -quats[i]
+    dq = np.clip(np.abs(np.sum(quats[1:] * quats[:-1], axis=1)), -1.0, 1.0)
+    delta = 2.0 * np.arccos(dq)
+    return np.insert(delta, 0, 0.0)
+
+# ----------------------------- Calibration ----------------------------- #
+
+def compute_energy_framewise_with_scale(channel_mat: Dict[str, np.ndarray],
+                                        global_scale: Optional[float] = None) -> np.ndarray:
+    eps = 1e-9
+    energy = None
+    acc_keys = ["imu/acc.x", "imu/acc.y", "imu/acc.z", "acc.x", "acc.y", "acc.z"]
+    acc_present = all(k in channel_mat for k in acc_keys[:3]) or all(k in channel_mat for k in acc_keys[3:6])
+    if acc_present:
+        if all(k in channel_mat for k in acc_keys[:3]):
+            ax, ay, az = [channel_mat[k] for k in acc_keys[:3]]
+        else:
+            ax, ay, az = [channel_mat[k] for k in acc_keys[3:6]]
+        dacc = np.linalg.norm(np.diff(np.stack([ax, ay, az], axis=1), axis=0), axis=1)
+        energy = np.insert(dacc, 0, 0.0)
+
+    quat_keys = ["imu/quat.w", "imu/quat.x", "imu/quat.y", "imu/quat.z",
+                 "quat.w", "quat.x", "quat.y", "quat.z"]
+    has_quat = all(k in channel_mat for k in quat_keys[:4]) or all(k in channel_mat for k in quat_keys[4:8])
+    if has_quat:
+        if all(k in channel_mat for k in quat_keys[:4]):
+            qw, qx, qy, qz = [channel_mat[k] for k in quat_keys[:4]]
+        else:
+            qw, qx, qy, qz = [channel_mat[k] for k in quat_keys[4:8]]
+        dquat = quaternion_delta_angles(qw, qx, qy, qz)
+        energy = dquat if energy is None else (energy + dquat)
+
+    if energy is None:
+        arr = np.stack(list(channel_mat.values()), axis=1)
+        d = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+        energy = np.insert(d, 0, 0.0)
+
+    if global_scale is not None and global_scale > eps:
+        energy = np.clip(energy / global_scale, 0, 1)
+    else:
+        maxe = np.max(energy)
+        if maxe > eps:
+            energy = energy / maxe
+    return energy
+
+def calibrate_thresholds_from_pure(files: List[str], schema: Schema) -> Dict[str, float]:
+    pure_means, pure_p95s, pure_durations = [], [], []
+    for path in files:
+        top = load_json(path)
+        label = extract_label(top, schema).lower()
+        if "background" not in label:
             continue
-    if schema is None or first_data is None:
-        raise RuntimeError("Failed to learn schema from any JSON file.")
+        samples = top.get(schema.sample_key, [])
+        if not samples:
+            continue
+        channel_mat = {}
+        for s in samples:
+            for k, v in extract_channels(s, schema).items():
+                channel_mat.setdefault(k, []).append(v)
+        for k in channel_mat:
+            channel_mat[k] = np.array(channel_mat[k], float)
+        energy = compute_energy_framewise_with_scale(channel_mat, None)
+        pure_means.append(np.mean(energy))
+        pure_p95s.append(np.percentile(energy, 95))
+        half = 0.5 * np.max(energy)
+        above = np.where(energy >= half)[0]
+        pure_durations.append(int((above[-1] - above[0] + 1) if len(above) else 0))
 
-    # Use window_size if expected_len not provided
-    if expected_len is None and schema.window_size is not None:
-        expected_len = schema.window_size
+    if not pure_means:
+        return dict(global_scale=1.0, noise_floor=0.02,
+                    bg_energy_threshold=0.15, gesture_energy_threshold=0.25,
+                    motion_duration_threshold=30)
 
-    params = QualityParams(expected_len=expected_len)
-    records: List[Dict[str, Any]] = []
+    median_p95, median_mean = np.median(pure_p95s), np.median(pure_means)
+    global_scale = max(1e-6, median_p95 * 5.0)
+    noise_floor = median_mean / global_scale
+    return dict(
+        global_scale=global_scale,
+        noise_floor=noise_floor,
+        bg_energy_threshold=max(0.08, noise_floor * 3.0),
+        gesture_energy_threshold=max(0.20, noise_floor * 7.0),
+        motion_duration_threshold=int(np.median(pure_durations) + 5)
+    )
 
-    # Analyze each file
-    for fname in files:
-        fpath = os.path.join(folder, fname)
+# ----------------------------- Metrics ----------------------------- #
+
+def compute_metrics_for_file(path: str, schema: Schema, expected_len: Optional[int] = None,
+                             calibration: Optional[Dict[str, float]] = None) -> Tuple[Metrics, np.ndarray]:
+    top = load_json(path)
+    label = extract_label(top, schema)
+    samples = top.get(schema.sample_key, [])
+    if not samples:
+        raise ValueError(f"No samples in {path}")
+
+    channel_mat = {}
+    for s in samples:
+        for k, v in extract_channels(s, schema).items():
+            channel_mat.setdefault(k, []).append(v)
+    for k in channel_mat:
+        channel_mat[k] = np.array(channel_mat[k], float)
+
+    energy = compute_energy_framewise_with_scale(channel_mat,
+                                                 calibration["global_scale"] if calibration else None)
+    n = len(energy)
+    peak_idx = int(np.argmax(energy))
+    peak_val = float(np.max(energy))
+    mean_e = float(np.mean(energy))
+    energy_std = float(np.std(energy))
+    energy_p95 = float(np.percentile(energy, 95))
+    diffs = np.diff(energy) if n > 1 else np.array([0.0])
+    energy_smoothness = float(np.clip(1.0 - np.std(diffs) / (mean_e + 1e-6), 0.0, 1.0))
+    half = 0.5 * peak_val
+    above = np.where(energy >= half)[0]
+    duration = int((above[-1] - above[0] + 1) if len(above) else 0)
+    energy_skewness = float(skew(energy)) if n > 2 else 0.0
+
+    BACKGROUND_ENERGY_THRESHOLD = calibration["bg_energy_threshold"] if calibration else 0.15
+    GESTURE_ENERGY_THRESHOLD = calibration["gesture_energy_threshold"] if calibration else 0.25
+    MOTION_DURATION_THRESHOLD = calibration["motion_duration_threshold"] if calibration else 30
+    noise_floor = calibration["noise_floor"] if calibration else 0.02
+
+    lbl = label.lower()
+    if "pure" in lbl:
+        if mean_e < BACKGROUND_ENERGY_THRESHOLD and duration < MOTION_DURATION_THRESHOLD:
+            type_detailed = "background_pure"
+        elif mean_e < GESTURE_ENERGY_THRESHOLD:
+            type_detailed = "background_motion"
+        else:
+            type_detailed = "gesture"
+    elif "motion" in lbl:
+        if mean_e > GESTURE_ENERGY_THRESHOLD or duration > MOTION_DURATION_THRESHOLD + 20:
+            type_detailed = "gesture"
+        else:
+            type_detailed = "background_motion"
+    else:
+        if mean_e > GESTURE_ENERGY_THRESHOLD or energy_p95 > BACKGROUND_ENERGY_THRESHOLD * 2.5:
+            type_detailed = "gesture"
+        elif mean_e > BACKGROUND_ENERGY_THRESHOLD:
+            type_detailed = "background_motion"
+        else:
+            type_detailed = "background_pure"
+
+    if type_detailed == "background_pure" and mean_e > noise_floor * 3:
+        type_detailed = "background_motion"
+
+    rating = max(0.0, 1.0 - energy_std)
+    notes = "auto-rated"
+    return Metrics(os.path.basename(path), label, n, type_detailed, peak_idx, peak_val, 100 * peak_idx / max(1, n - 1),
+                   mean_e, energy_std, energy_p95, energy_smoothness, energy_skewness,
+                   duration, 0.5, True, rating, notes), energy
+
+# ----------------------------- Folder Analysis ----------------------------- #
+
+def color_for_rating(r: float) -> str:
+    if r >= 0.8: return Fore.GREEN
+    if r >= 0.5: return Fore.YELLOW
+    return Fore.RED
+
+def analyze_folder(folder: str, plot=False, review=False, auto_delete_low=None,
+                   permanent=False, csv_name="gesture_quality_report.csv",
+                   expected_len=None, auto_delete_type=None,
+                   calibrate_from_pure=False, use_calibration=None):
+    colorama_init()
+    files = list_json_files(folder)
+    if not files:
+        print("No JSON files found.")
+        return pd.DataFrame()
+
+    schema = find_schema(load_json(files[0]))
+    calibration = None
+    if use_calibration:
+        with open(use_calibration, "r") as f:
+            calibration = json.load(f)
+        print(f"[Calibration] Loaded from {use_calibration}: {calibration}")
+    elif calibrate_from_pure:
+        calibration = calibrate_thresholds_from_pure(files, schema)
+        cal_path = os.path.join(folder, "calibration.json")
+        with open(cal_path, "w") as f:
+            json.dump(calibration, f, indent=2)
+        print(f"[Calibration] Saved to {cal_path}\n{calibration}")
+
+    records, energies = [], {}
+    for path in files:
         try:
-            data = load_json(fpath)
-            values, _time = extract_matrix(data, schema)
-            frames = values.shape[0]
-            energy, dbg = compute_motion_energy(values, schema.channel_names, smooth_k=1)
-            metrics = evaluate_quality(energy, frames, params)
-            sample_type = "background" if metrics.get("is_background") else "gesture"
-
-            records.append({
-                "file": fname,
-                "label": str(data.get("label", data.get("meta", {}).get("gesture_label", "?"))),
-                "type": sample_type,
-                "frames": int(frames),
-                "peak%": round(metrics["peak_pct"], 1) if not math.isnan(metrics["peak_pct"]) else np.nan,
-                "length_ok": metrics["length_ok"],
-                "centered": metrics["centered"],
-                "stillness": metrics["stillness"],
-                "signal_ok": metrics["signal_ok"],
-                "rating": round(metrics["score"], 3),
-                "notes": "; ".join(metrics["notes"]),
-            })
-        except Exception as e:
-            records.append({
-                "file": fname,
-                "label": "?",
-                "type": "error",
-                "frames": 0,
-                "peak%": np.nan,
-                "length_ok": False,
-                "centered": False,
-                "stillness": False,
-                "signal_ok": False,
-                "rating": 0.0,
-                "notes": f"error: {type(e).__name__}: {e}",
-            })
+            m, e = compute_metrics_for_file(path, schema, expected_len, calibration)
+            energies[path], records = e, records + [asdict(m)]
+        except Exception as err:
+            print(f"{Fore.RED}Error: {path}: {err}{Style.RESET_ALL}")
 
     df = pd.DataFrame(records)
-    df.sort_values(by=["type", "rating", "file"], ascending=[True, False, True], inplace=True)
-    df.reset_index(drop=True, inplace=True)
+    df.to_csv(os.path.join(folder, csv_name), index=False)
+    print(f"\nSaved report: {csv_name}")
 
-    if save_csv:
-        out_path = os.path.join(folder, "gesture_quality_report.csv")
-        df.to_csv(out_path, index=False, encoding="utf-8")
-        print(f"[Saved] {out_path}")
+    if calibration:
+        print("\n[Calibration Summary]")
+        for k, v in calibration.items():
+            print(f"  {k}: {v}")
 
-    # Optional plotting
-    if plot_energy and not df.empty:
-        try:
-            import matplotlib.pyplot as plt
-            top_fname = str(df.iloc[0]["file"])
-            top_data = load_json(os.path.join(folder, top_fname))
-            values, _ = extract_matrix(top_data, schema)
-            energy, _ = compute_motion_energy(values, schema.channel_names, smooth_k=3)
-            plt.figure()
-            plt.title(f"Energy over time: {top_fname}")
-            plt.plot(np.arange(len(energy)), energy)
-            plt.xlabel("Frame")
-            plt.ylabel("Energy (a.u.)")
-            plt.show()
-        except Exception as e:
-            print(f"[Plot skipped] {e}")
+    # Color summary
+    for t in ["gesture", "background_motion", "background_pure"]:
+        subset = df[df["type_detailed"] == t].head(5)
+        if subset.empty: continue
+        print(f"\n{Style.BRIGHT}{t.upper()}{Style.RESET_ALL}")
+        for _, row in subset.iterrows():
+            c = color_for_rating(row["rating"])
+            print(f" {c}{row['rating']:.3f}{Style.RESET_ALL}  {row['file']}  "
+                  f"frames={row['frames']}  meanE={row['energy_mean']:.3f}")
 
-    # Pretty print
-    display_cols = ["file", "label", "type", "frames", "peak%", "length_ok", "centered", "stillness",
-                    "signal_ok", "rating", "notes"]
-    print(df[display_cols].to_string(index=False))
+    # Deletion options
+    if auto_delete_low is not None:
+        trash = os.path.join(folder, "trash")
+        os.makedirs(trash, exist_ok=True)
+        low = df[df["rating"] < auto_delete_low]
+        for f in low["file"]:
+            src = os.path.join(folder, f)
+            if os.path.exists(src):
+                if permanent: os.remove(src)
+                else: shutil.move(src, os.path.join(trash, f))
+        print(f"Deleted {len(low)} files below rating {auto_delete_low}")
+
+    if auto_delete_type:
+        trash = os.path.join(folder, "trash")
+        os.makedirs(trash, exist_ok=True)
+        sub = df[df["type_detailed"] == auto_delete_type]
+        for f in sub["file"]:
+            src = os.path.join(folder, f)
+            if os.path.exists(src):
+                if permanent: os.remove(src)
+                else: shutil.move(src, os.path.join(trash, f))
+        print(f"Deleted {len(sub)} of type {auto_delete_type}")
+
+    if plot: plot_summaries(df, energies, folder)
+    if review: interactive_review(df, energies, folder, permanent)
     return df
 
+# ----------------------------- Plotting & Review ----------------------------- #
 
-# ---------------------------
-# CLI
-# ---------------------------
+def plot_summaries(df, energies, folder):
+    out = os.path.join(folder, "analysis_plots")
+    os.makedirs(out, exist_ok=True)
+    plt.figure()
+    df["type_detailed"].value_counts().plot(kind="bar")
+    plt.title("Counts by Type")
+    plt.savefig(os.path.join(out, "counts.png")); plt.close()
 
-def parse_args(argv: Optional[Sequence[str]] = None):
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("folder")
-    parser.add_argument("--expected-len", type=int, default=None)
-    csv_group = parser.add_mutually_exclusive_group()
-    csv_group.add_argument("--csv", dest="csv", action="store_true")
-    csv_group.add_argument("--no-csv", dest="csv", action="store_false")
-    parser.set_defaults(csv=False)
-    plot_group = parser.add_mutually_exclusive_group()
-    plot_group.add_argument("--plot-energy", dest="plot_energy", action="store_true")
-    plot_group.add_argument("--no-plot-energy", dest="plot_energy", action="store_false")
-    parser.set_defaults(plot_energy=False)
-    parser.add_argument(
-        "--cleanup-lte",
-        type=float,
-        default=None,
-        help="After analysis, delete files whose rating <= this threshold (e.g., --cleanup-lte 0.5)"
-    )
-    return parser.parse_args(argv)
+    plt.figure()
+    for t in df["type_detailed"].unique():
+        plt.hist(df[df["type_detailed"]==t]["rating"], bins=20, alpha=0.5, label=t)
+    plt.legend(); plt.title("Rating Distributions")
+    plt.savefig(os.path.join(out, "ratings.png")); plt.close()
+    print(f"Saved plots to {out}")
 
+def interactive_review(df, energies, folder, permanent=False):
+    trash = os.path.join(folder, "trash")
+    if not permanent: os.makedirs(trash, exist_ok=True)
+    review_df = df.sort_values(by="rating", ascending=True)
+    for _, row in review_df.iterrows():
+        name, file = row["file"], os.path.join(folder, row["file"])
+        energy = None
+        for k in energies.keys():
+            if os.path.basename(k) == name:
+                energy = energies[k]; break
+        plt.figure()
+        plt.plot(energy)
+        plt.title(f"{name} | {row['type_detailed']} ({row['rating']:.2f})")
+        plt.show()
+        ans = input("Keep [Enter], Delete [d], Quit [q]: ").strip().lower()
+        if ans == "d":
+            if permanent: os.remove(file)
+            else: shutil.move(file, os.path.join(trash, name))
+            print(f"Deleted {name}")
+        elif ans == "q": break
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+# ----------------------------- CLI ----------------------------- #
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(description="Gesture Quality Analyzer (Calibrated)")
+    p.add_argument("folder")
+    p.add_argument("--plot", action="store_true")
+    p.add_argument("--review", action="store_true")
+    p.add_argument("--auto-delete-low", type=float)
+    p.add_argument("--auto-delete-type", type=str)
+    p.add_argument("--permanent", action="store_true")
+    p.add_argument("--csv-name", type=str, default="gesture_quality_report.csv")
+    p.add_argument("--expected-len", type=int)
+    p.add_argument("--calibrate-from-pure", action="store_true")
+    p.add_argument("--use-calibration", type=str)
+    return p.parse_args(argv)
+
+def main(argv):
     args = parse_args(argv)
     folder = os.path.abspath(args.folder)
     if not os.path.isdir(folder):
         print(f"Folder not found: {folder}")
-        return 2
-    try:
-        results = analyze_folder(folder, expected_len=args.expected_len, save_csv=args.csv, plot_energy=args.plot_energy)
-        if args.cleanup_lte is not None:
-            deleted, total = cleanup_by_threshold(results, args.cleanup_lte, base_dir=folder)
-            if total is None:
-                print("[Warning] Cleanup requested but analysis results unavailable; no files deleted.")
-            else:
-                print(f"[Cleanup] Deleted {deleted} of {total} files with rating <= {args.cleanup_lte}")
-    except Exception as e:
-        print(f"[Error] {type(e).__name__}: {e}")
         return 1
+    analyze_folder(folder, args.plot, args.review, args.auto_delete_low,
+                   args.permanent, args.csv_name, args.expected_len,
+                   args.auto_delete_type, args.calibrate_from_pure,
+                   args.use_calibration)
     return 0
 
-
-def cleanup_by_threshold(results, threshold: float, base_dir: str) -> tuple[int, Optional[int]]:
-    """
-    Delete files with rating <= threshold.
-    """
-    import os
-
-    if results is None:
-        return (0, None)
-
-    if isinstance(results, (list, tuple)) and len(results) == 2:
-        first, second = results[0], results[1]
-        if hasattr(first, "iterrows") or isinstance(first, (list, tuple, dict)):
-            results = first
-
-    items = []
-    if hasattr(results, "iterrows") and hasattr(results, "columns"):
-        for _, row in results.iterrows():
-            p = None
-            for key in ("file", "path", "filepath"):
-                if key in row and row[key] is not None:
-                    p = row[key]
-                    break
-            r = row["rating"] if "rating" in row else None
-            if p is not None and r is not None:
-                items.append((p, r))
-    else:
-        iterable = results
-        if isinstance(results, dict):
-            iterable = [results]
-        def extract(item):
-            if isinstance(item, dict):
-                p = item.get("path") or item.get("file") or item.get("filepath")
-                r = item.get("rating")
-                return (p, r)
-            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                return (item[0], item[1])
-            return (None, None)
-        for it in iterable:
-            p, r = extract(it)
-            if p is not None and r is not None:
-                items.append((p, r))
-
-    if not items:
-        return (0, 0)
-
-    to_delete = []
-    for p, r in items:
-        try:
-            r_val = float(r)
-        except Exception:
-            continue
-        if r_val <= threshold:
-            full_path = p if os.path.isabs(p) else os.path.join(base_dir, p)
-            to_delete.append(full_path)
-
-    deleted = 0
-    for fp in to_delete:
-        try:
-            if os.path.isfile(fp):
-                os.remove(fp)
-                deleted += 1
-        except Exception as e:
-            print(f"[Cleanup Warning] Could not delete '{fp}': {e}")
-
-    return (deleted, len(items))
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main(sys.argv[1:]))
