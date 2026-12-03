@@ -8,8 +8,11 @@
 /_*
 
 # Hidden
+/IMAGES
+/VIDEO
 /HIDE
 */HIDE
+*
 /.idea
 
 # VENV

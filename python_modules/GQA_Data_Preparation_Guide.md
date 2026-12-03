@@ -79,9 +79,7 @@ python python_modules/GQA.py ./_multifest/data/gestures/background-non-gesture -
 
 **Command (example for punch):**
 ```bash
-python GQA.py ./_multifest/data/gestures/punch \
-    --use-calibration ./_multifest/data/background-pure/calibration.json \
-    --plot --review
+python python_modules/GQA.py ./_multifest/data/gestures/punch --use-calibration ./_multifest/data/gestures/background-pure/calibration.json --plot --review
 ```
 
 **Actions:**
@@ -89,9 +87,7 @@ python GQA.py ./_multifest/data/gestures/punch \
 - Look for clean single peaks in the energy plot.
 - Auto-delete poor samples:
   ```bash
-  python GQA.py ./_multifest/data/gestures/punch \
-      --use-calibration ./_multifest/data/gestures/background-pure/calibration.json \
-      --auto-delete-low 0.35
+  python python_modules/GQA.py ./_multifest/data/gestures/punch --use-calibration ./_multifest/data/gestures/background-pure/calibration.json --auto-delete-low 0.35
   ```
 
 Repeat for each gesture type (wave, swipe, etc.).

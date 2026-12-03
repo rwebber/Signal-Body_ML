@@ -124,15 +124,18 @@ class GestureDataModel:
         all_gestures = []
         for label in os.listdir(self.gestures_dir):
             label_dir = os.path.join(self.gestures_dir, label)
-            if os.path.isdir(label_dir):
-                for filename in os.listdir(label_dir):
-                    if filename.endswith('.json'):
-                        file_path = os.path.join(label_dir, filename)
-                        try:
-                            gesture_data = self.load_gesture(file_path)
-                            all_gestures.append(gesture_data)
-                        except Exception as e:
-                            print(f"Error loading {file_path}: {e}")
+            if not os.path.isdir(label_dir):
+                continue
+            if label.lower() == "trash":
+                continue
+            for filename in os.listdir(label_dir):
+                if filename.endswith('.json'):
+                    file_path = os.path.join(label_dir, filename)
+                    try:
+                        gesture_data = self.load_gesture(file_path)
+                        all_gestures.append(gesture_data)
+                    except Exception as e:
+                        print(f"Error loading {file_path}: {e}")
         return all_gestures
 
     # -------------------------------------------------------------------------
